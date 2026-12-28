@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Jellyfin.Data.Enums;
@@ -25,8 +26,13 @@ namespace Jellyfin.Plugin.Youtarr.Providers;
 /// </summary>
 public partial class YoutarrSeasonRegroupTask : ILibraryPostScanTask
 {
+    private const string ItemPersistenceServiceTypeName =
+        "MediaBrowser.Controller.Persistence.IItemPersistenceService";
+
+    private static readonly Type[] DeleteItemParameterTypes = { typeof(IReadOnlyList<Guid>) };
+
     private readonly ILibraryManager _libraryManager;
-    private readonly IItemRepository _itemRepository;
+    private readonly Lazy<Action<IReadOnlyList<Guid>>?> _deleteItems;
     private readonly ILogger<YoutarrSeasonRegroupTask> _logger;
 
     /// <summary>
@@ -34,11 +40,15 @@ public partial class YoutarrSeasonRegroupTask : ILibraryPostScanTask
     /// </summary>
     public YoutarrSeasonRegroupTask(
         ILibraryManager libraryManager,
-        IItemRepository itemRepository,
+        IServiceProvider serviceProvider,
         ILogger<YoutarrSeasonRegroupTask> logger)
     {
+        ArgumentNullException.ThrowIfNull(libraryManager);
+        ArgumentNullException.ThrowIfNull(serviceProvider);
+        ArgumentNullException.ThrowIfNull(logger);
+
         _libraryManager = libraryManager;
-        _itemRepository = itemRepository;
+        _deleteItems = new Lazy<Action<IReadOnlyList<Guid>>?>(() => ResolveDeleteItemAction(serviceProvider));
         _logger = logger;
     }
 
@@ -284,24 +294,107 @@ public partial class YoutarrSeasonRegroupTask : ILibraryPostScanTask
             .OfType<Season>()
             .ToList();
 
-        foreach (var season in seasons)
+        DeletePhantomSeasons(
+            seasons,
+            populatedSeasonIds,
+            protectedSeasonIds,
+            series.Name,
+            _deleteItems,
+            _logger,
+            cancellationToken);
+    }
+
+    internal static void DeletePhantomSeasons(
+        IReadOnlyList<Season> seasons,
+        HashSet<Guid> populatedSeasonIds,
+        HashSet<Guid> protectedSeasonIds,
+        string? seriesName,
+        Lazy<Action<IReadOnlyList<Guid>>?> deleteItemsAccessor,
+        ILogger logger,
+        CancellationToken cancellationToken)
+    {
+        var phantomSeasons = seasons
+            .Where(season => !populatedSeasonIds.Contains(season.Id) && !protectedSeasonIds.Contains(season.Id))
+            .ToList();
+
+        if (phantomSeasons.Count == 0)
+        {
+            return;
+        }
+
+        var deleteItems = deleteItemsAccessor.Value;
+        if (deleteItems is null)
+        {
+            LogPhantomSeasonDeletionUnavailable(logger, phantomSeasons.Count, seriesName);
+            return;
+        }
+
+        foreach (var season in phantomSeasons)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (populatedSeasonIds.Contains(season.Id) || protectedSeasonIds.Contains(season.Id))
-            {
-                continue;
-            }
-
             // LibraryManager.DeleteItem recursively enumerates the physical directory and would
             // delete its episode records even after they were reparented. Delete only the now-
-            // childless season row; IItemRepository follows persisted ParentId links, not paths.
+            // childless season row; persistence-layer deletion follows persisted ParentId links,
+            // not physical paths.
             season.ParentId = Guid.Empty;
             season.SeriesId = Guid.Empty;
             season.SeriesName = null;
-            _itemRepository.DeleteItem(season.Id);
-            LogPhantomSeasonDeleted(_logger, season.Name, season.IndexNumber);
+            deleteItems(new[] { season.Id });
+            LogPhantomSeasonDeleted(logger, season.Name, season.IndexNumber);
         }
+    }
+
+    internal static Action<IReadOnlyList<Guid>>? ResolveDeleteItemAction(IServiceProvider serviceProvider)
+    {
+        ArgumentNullException.ThrowIfNull(serviceProvider);
+
+        // Jellyfin 12.x moved DeleteItem from IItemRepository to IItemPersistenceService.
+        // Look it up dynamically from the runtime MediaBrowser.Controller assembly so a single
+        // plugin binary supports both Jellyfin 10.11.x and 12.x without missing-method crashes.
+        var persistenceServiceType = typeof(IItemRepository).Assembly.GetType(ItemPersistenceServiceTypeName);
+        return ResolveDeleteItemAction(serviceProvider, persistenceServiceType, typeof(IItemRepository));
+    }
+
+    internal static Action<IReadOnlyList<Guid>>? ResolveDeleteItemAction(
+        IServiceProvider serviceProvider,
+        Type? persistenceServiceType,
+        Type? itemRepositoryType)
+    {
+        ArgumentNullException.ThrowIfNull(serviceProvider);
+
+        return TryBindDeleteItem(serviceProvider, persistenceServiceType)
+            ?? TryBindDeleteItem(serviceProvider, itemRepositoryType);
+    }
+
+    private static Action<IReadOnlyList<Guid>>? TryBindDeleteItem(
+        IServiceProvider serviceProvider,
+        Type? serviceType)
+    {
+        if (serviceType is null)
+        {
+            return null;
+        }
+
+        var deleteMethod = serviceType.GetMethod(
+            "DeleteItem",
+            BindingFlags.Public | BindingFlags.Instance,
+            binder: null,
+            types: DeleteItemParameterTypes,
+            modifiers: null);
+
+        if (deleteMethod is null || deleteMethod.ReturnType != typeof(void))
+        {
+            return null;
+        }
+
+        var service = serviceProvider.GetService(serviceType);
+        if (service is null)
+        {
+            return null;
+        }
+
+        return deleteMethod.CreateDelegate<Action<IReadOnlyList<Guid>>>(service);
     }
 
     private static void ProtectExistingSeasonLink(Episode episode, HashSet<Guid> protectedSeasonIds)
@@ -434,6 +527,9 @@ public partial class YoutarrSeasonRegroupTask : ILibraryPostScanTask
 
     [LoggerMessage(LogLevel.Information, "[Youtarr] Removed empty phantom season '{SeasonName}' (index {SeasonIndex}).")]
     private static partial void LogPhantomSeasonDeleted(ILogger logger, string? seasonName, int? seasonIndex);
+
+    [LoggerMessage(LogLevel.Warning, "[Youtarr] Unable to remove {Count} empty phantom season(s) for series '{SeriesName}' because neither IItemPersistenceService.DeleteItem nor IItemRepository.DeleteItem is available.")]
+    private static partial void LogPhantomSeasonDeletionUnavailable(ILogger logger, int count, string? seriesName);
 }
 
 internal readonly record struct YoutarrSeasonTarget(int Index, string Name);
